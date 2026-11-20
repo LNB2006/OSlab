@@ -11,6 +11,10 @@
  */
 pagetable_t kernel_pagetable;
 
+static int kvmmap_table(pagetable_t, uint64, uint64, uint64, int);
+static void kvmfreewalk(pagetable_t);
+static void vmprintwalk(pagetable_t, int, uint64);
+
 extern char etext[];  // kernel.ld sets this to end of kernel code.
 
 extern char trampoline[];  // trampoline.S
@@ -18,31 +22,47 @@ extern char trampoline[];  // trampoline.S
 /*
  * create a direct-map page table for the kernel.
  */
-void kvminit() {
-  kernel_pagetable = (pagetable_t)kalloc();
-  memset(kernel_pagetable, 0, PGSIZE);
+pagetable_t kvmcreate(void) {
+  pagetable_t pagetable = (pagetable_t)kalloc();
+  if (pagetable == 0) return 0;
+  memset(pagetable, 0, PGSIZE);
 
   // uart registers
-  kvmmap(UART0, UART0, PGSIZE, PTE_R | PTE_W);
+  if (kvmmap_table(pagetable, UART0, UART0, PGSIZE, PTE_R | PTE_W) < 0) goto bad;
 
   // virtio mmio disk interface
-  kvmmap(VIRTIO0, VIRTIO0, PGSIZE, PTE_R | PTE_W);
-
-  // CLINT
-  kvmmap(CLINT, CLINT, 0x10000, PTE_R | PTE_W);
+  if (kvmmap_table(pagetable, VIRTIO0, VIRTIO0, PGSIZE, PTE_R | PTE_W) < 0) goto bad;
 
   // PLIC
-  kvmmap(PLIC, PLIC, 0x400000, PTE_R | PTE_W);
+  if (kvmmap_table(pagetable, PLIC, PLIC, 0x400000, PTE_R | PTE_W) < 0) goto bad;
 
   // map kernel text executable and read-only.
-  kvmmap(KERNBASE, KERNBASE, (uint64)etext - KERNBASE, PTE_R | PTE_X);
+  if (kvmmap_table(pagetable, KERNBASE, KERNBASE, (uint64)etext - KERNBASE, PTE_R | PTE_X) < 0)
+    goto bad;
 
   // map kernel data and the physical RAM we'll make use of.
-  kvmmap((uint64)etext, (uint64)etext, PHYSTOP - (uint64)etext, PTE_R | PTE_W);
+  if (kvmmap_table(pagetable, (uint64)etext, (uint64)etext, PHYSTOP - (uint64)etext,
+                   PTE_R | PTE_W) < 0)
+    goto bad;
 
   // map the trampoline for trap entry/exit to
   // the highest virtual address in the kernel.
-  kvmmap(TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X);
+  if (kvmmap_table(pagetable, TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X) < 0)
+    goto bad;
+
+  return pagetable;
+
+bad:
+  kvmfreewalk(pagetable);
+  return 0;
+}
+
+void kvminit() {
+  if ((kernel_pagetable = kvmcreate()) == 0) panic("kvminit");
+
+  // CLINT stays in the global kernel page table. Omitting it from private
+  // kernel page tables leaves the low address range available to user pages.
+  kvmmap(CLINT, CLINT, 0x10000, PTE_R | PTE_W);
 }
 
 // Switch h/w page table register to the kernel's page table,
@@ -102,6 +122,10 @@ uint64 walkaddr(pagetable_t pagetable, uint64 va) {
 // does not flush TLB or enable paging.
 void kvmmap(uint64 va, uint64 pa, uint64 sz, int perm) {
   if (mappages(kernel_pagetable, va, sz, pa, perm) != 0) panic("kvmmap");
+}
+
+static int kvmmap_table(pagetable_t pagetable, uint64 va, uint64 pa, uint64 sz, int perm) {
+  return mappages(pagetable, va, sz, pa, perm);
 }
 
 // translate a kernel virtual address to
@@ -192,6 +216,7 @@ uint64 uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz) {
   uint64 a;
 
   if (newsz < oldsz) return oldsz;
+  if (newsz > PLIC) return 0;
 
   oldsz = PGROUNDUP(oldsz);
   for (a = oldsz; a < newsz; a += PGSIZE) {
@@ -241,6 +266,81 @@ void freewalk(pagetable_t pagetable) {
     }
   }
   kfree((void *)pagetable);
+}
+
+// Recursively free only page-table pages. Leaf mappings point at shared
+// kernel memory (or an already-owned kernel stack) and must not be freed here.
+static void kvmfreewalk(pagetable_t pagetable) {
+  for (int i = 0; i < 512; i++) {
+    pte_t pte = pagetable[i];
+    if ((pte & PTE_V) && (pte & (PTE_R | PTE_W | PTE_X)) == 0)
+      kvmfreewalk((pagetable_t)PTE2PA(pte));
+    pagetable[i] = 0;
+  }
+  kfree((void *)pagetable);
+}
+
+void kvmfree(pagetable_t pagetable) {
+  if (pagetable) kvmfreewalk(pagetable);
+}
+
+// Share the user's last-level page-table pages with the private kernel page
+// table. PLIC's L1 index is the first index reserved for kernel mappings.
+void sync_pagetable(pagetable_t user, pagetable_t kernel) {
+  pte_t kp = kernel[PX(2, 0)];
+  if ((kp & PTE_V) == 0 || (kp & (PTE_R | PTE_W | PTE_X)) != 0) panic("sync_pagetable: kernel");
+
+  pagetable_t kl1 = (pagetable_t)PTE2PA(kp);
+  pagetable_t ul1 = 0;
+  pte_t up = user[PX(2, 0)];
+  if (up & PTE_V) {
+    if (up & (PTE_R | PTE_W | PTE_X)) panic("sync_pagetable: user");
+    ul1 = (pagetable_t)PTE2PA(up);
+  }
+
+  for (int i = 0; i < PX(1, PLIC); i++) kl1[i] = ul1 ? ul1[i] : 0;
+  sfence_vma();
+}
+
+// Detach shared user page-table pages before freeing a private kernel page
+// table, preventing the user page-table pages from being freed twice.
+void kvm_unmap_user(pagetable_t kernel) {
+  pte_t kp = kernel[PX(2, 0)];
+  if ((kp & PTE_V) == 0 || (kp & (PTE_R | PTE_W | PTE_X)) != 0) return;
+  pagetable_t kl1 = (pagetable_t)PTE2PA(kp);
+  for (int i = 0; i < PX(1, PLIC); i++) kl1[i] = 0;
+}
+
+static void vmprintwalk(pagetable_t pagetable, int level, uint64 va) {
+  for (int i = 0; i < 512; i++) {
+    pte_t pte = pagetable[i];
+    if ((pte & PTE_V) == 0) continue;
+
+    int depth = 3 - level;
+    for (int j = 0; j < depth; j++) {
+      printf("||");
+      if (j + 1 < depth) printf("   ");
+    }
+
+    uint64 entryva = va | ((uint64)i << PXSHIFT(level));
+    uint64 pa = PTE2PA(pte);
+    char *r = (pte & PTE_R) ? "r" : "-";
+    char *w = (pte & PTE_W) ? "w" : "-";
+    char *x = (pte & PTE_X) ? "x" : "-";
+    char *u = (pte & PTE_U) ? "u" : "-";
+
+    if ((pte & (PTE_R | PTE_W | PTE_X)) == 0) {
+      printf("idx: %d: pa: %p, flags: %s%s%s%s\n", i, pa, r, w, x, u);
+      if (level > 0) vmprintwalk((pagetable_t)pa, level - 1, entryva);
+    } else {
+      printf("idx: %d: va: %p -> pa: %p, flags: %s%s%s%s\n", i, entryva, pa, r, w, x, u);
+    }
+  }
+}
+
+void vmprint(pagetable_t pagetable) {
+  printf("page table %p\n", pagetable);
+  vmprintwalk(pagetable, 2, 0);
 }
 
 // Free user memory pages,
@@ -316,21 +416,11 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
 // Copy len bytes to dst from virtual address srcva in a given page table.
 // Return 0 on success, -1 on error.
 int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
-  uint64 n, va0, pa0;
-
-  while (len > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) return -1;
-    n = PGSIZE - (srcva - va0);
-    if (n > len) n = len;
-    memmove(dst, (void *)(pa0 + (srcva - va0)), n);
-
-    len -= n;
-    dst += n;
-    srcva = va0 + PGSIZE;
-  }
-  return 0;
+  uint64 old = r_sstatus();
+  w_sstatus(old | SSTATUS_SUM);
+  int result = copyin_new(pagetable, dst, srcva, len);
+  w_sstatus(old);
+  return result;
 }
 
 // Copy a null-terminated string from user to kernel.
@@ -338,38 +428,11 @@ int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
 // until a '\0', or max.
 // Return 0 on success, -1 on error.
 int copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max) {
-  uint64 n, va0, pa0;
-  int got_null = 0;
-
-  while (got_null == 0 && max > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) return -1;
-    n = PGSIZE - (srcva - va0);
-    if (n > max) n = max;
-
-    char *p = (char *)(pa0 + (srcva - va0));
-    while (n > 0) {
-      if (*p == '\0') {
-        *dst = '\0';
-        got_null = 1;
-        break;
-      } else {
-        *dst = *p;
-      }
-      --n;
-      --max;
-      p++;
-      dst++;
-    }
-
-    srcva = va0 + PGSIZE;
-  }
-  if (got_null) {
-    return 0;
-  } else {
-    return -1;
-  }
+  uint64 old = r_sstatus();
+  w_sstatus(old | SSTATUS_SUM);
+  int result = copyinstr_new(pagetable, dst, srcva, max);
+  w_sstatus(old);
+  return result;
 }
 
 // check if use global kpgtbl or not
