@@ -41,6 +41,7 @@ w_mepc(uint64 x)
 // Supervisor Status Register, sstatus
 
 #define SSTATUS_SPP (1L << 8)  // Previous mode, 1=Supervisor, 0=User
+// 实验四：允许 S 模式对 PTE_U 页进行数据访问；仍受 R/W 等页权限约束。
 #define SSTATUS_SUM (1L << 18) // Permit supervisor access to user pages
 #define SSTATUS_SPIE (1L << 5) // Supervisor Previous Interrupt Enable
 #define SSTATUS_UPIE (1L << 4) // User Previous Interrupt Enable

@@ -37,6 +37,8 @@ void procinit(void) {
     uint64 va = KSTACK((int)(p - proc));
     kvmmap(va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
     p->kstack = va;
+    // 启动时为每个进程槽位分配一次，后续槽位复用时继续使用；freeproc 不释放它。
+    // 保存物理地址，便于把同一栈页再次映射进该槽位当前进程的私有内核页表。
     p->kstack_pa = (uint64)pa;
   }
   kvminithart();
@@ -113,6 +115,7 @@ found:
   }
 
   // A private kernel page table, including this process's kernel stack.
+  // 共享的内核映射 + 当前进程的栈映射，才足以在切换 satp 后继续执行内核代码。
   p->k_pagetable = kvmcreate();
   if (p->k_pagetable == 0 ||
       mappages(p->k_pagetable, p->kstack, PGSIZE, p->kstack_pa, PTE_R | PTE_W) < 0) {
@@ -137,6 +140,8 @@ static void freeproc(struct proc *p) {
   if (p->trapframe) kfree((void *)p->trapframe);
   p->trapframe = 0;
   if (p->k_pagetable) {
+    // 先断开借用的用户 L0 表，再释放私有表；随后用户回收路径才释放用户 L0 表。
+    // 若直接递归 kvmfree，用户 L0 表会被重复释放。内核栈页在本实现中保留复用。
     kvm_unmap_user(p->k_pagetable);
     kvmfree(p->k_pagetable);
   }
@@ -207,6 +212,7 @@ void userinit(void) {
   // and data into it.
   uvminit(p->pagetable, initcode, sizeof(initcode));
   p->sz = PGSIZE;
+  // 第一个进程也必须建立双重映射，才能在内核态直接读取 initcode 的用户地址。
   sync_pagetable(p->pagetable, p->k_pagetable);
 
   // prepare for the very first "return" from kernel to user.
@@ -236,6 +242,7 @@ int growproc(int n) {
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
   p->sz = sz;
+  // sbrk 扩缩内存后刷新共享入口与 TLB，保证私有表对应当前用户空间。
   sync_pagetable(p->pagetable, p->k_pagetable);
   return 0;
 }
@@ -259,6 +266,7 @@ int fork(void) {
     return -1;
   }
   np->sz = p->sz;
+  // 子进程共享的是“子进程自己的”L0 表，而不是父进程的物理用户页面。
   sync_pagetable(np->pagetable, np->k_pagetable);
 
   np->parent = p;
@@ -448,12 +456,14 @@ void scheduler(void) {
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+        // swtch 只切换寄存器上下文，不会替我们切换 satp；必须显式加载页表。
         w_satp(MAKE_SATP(p->k_pagetable));
         sfence_vma();
         swtch(&c->context, &p->context);
 
         // Process is done running for now.
         // It should have changed its p->state before coming back.
+        // scheduler 不属于某个用户进程，返回后恢复全局表再选择下一个进程。
         kvminithart();
         c->proc = 0;
 

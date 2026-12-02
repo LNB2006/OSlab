@@ -160,6 +160,7 @@ int             uartgetc(void);
 // vm.c
 void            kvminit(void);
 void            kvminithart(void);
+// 实验四新增接口：建私有表、释放结构、断开用户共享、同步用户映射。
 pagetable_t     kvmcreate(void);
 void            kvmfree(pagetable_t);
 void            kvm_unmap_user(pagetable_t);

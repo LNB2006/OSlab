@@ -95,9 +95,11 @@ int exec(char *path, char **argv) {
   p->sz = sz;
   p->trapframe->epc = elf.entry;  // initial program counter = main
   p->trapframe->sp = sp;          // initial stack pointer
+  // 提交新映像后先让内核表改指向新用户 L0 表，再释放旧表，避免残留悬空引用。
   sync_pagetable(p->pagetable, p->k_pagetable);
   proc_freepagetable(oldpagetable, oldsz);
 
+  // 只输出首进程 exec 成功后的页表，避免每次执行命令都打印一大段。
   if (p->pid == 1) vmprint(p->pagetable);
 
   return argc;  // this ends up in a0, the first argument to main(argc, argv)
