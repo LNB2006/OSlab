@@ -85,8 +85,8 @@ void usertrapret(void) {
 
   // set up trapframe values that uservec will need when
   // the process next re-enters the kernel.
-  // 此语句初始版就存在：现在 r_satp 保存私有内核表，下一次 uservec 会恢复它。
-  // 因为读取“当前”satp，任务二无需改动这条语句就能配合 scheduler 的页表切换。
+  //现在 r_satp 保存私有内核表，下一次 uservec 会恢复它。
+  // 因为读取“当前”satp，无需改动这条语句就能配合 scheduler 的页表切换。
   p->trapframe->kernel_satp = r_satp();          // kernel page table
   p->trapframe->kernel_sp = p->kstack + PGSIZE;  // process's kernel stack
   p->trapframe->kernel_trap = (uint64)usertrap;
