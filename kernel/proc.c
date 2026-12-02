@@ -107,7 +107,7 @@ found:
   }
 
   // An empty user page table.
-  p->pagetable = proc_pagetable(p);
+  p->pagetable = proc_pagetable(p);//创建用户页表
   if (p->pagetable == 0) {
     freeproc(p);
     release(&p->lock);
@@ -115,8 +115,8 @@ found:
   }
 
   // A private kernel page table, including this process's kernel stack.
-  // 共享的内核映射 + 当前进程的栈映射，才足以在切换 satp 后继续执行内核代码。
-  p->k_pagetable = kvmcreate();
+  // 不同进程的内核映射到同一+ 当前进程的栈映射，才足以在切换 satp 后继续执行内核代码。
+  p->k_pagetable = kvmcreate();//私有进程独立内核页表
   if (p->k_pagetable == 0 ||
       mappages(p->k_pagetable, p->kstack, PGSIZE, p->kstack_pa, PTE_R | PTE_W) < 0) {
     freeproc(p);
