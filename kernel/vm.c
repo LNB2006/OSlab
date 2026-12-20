@@ -9,7 +9,7 @@
 /*
  * the kernel's page table.
  */
-pagetable_t kernel_pagetable;
+pagetable_t kernel_pagetable;//全局内核页表
 
 static int kvmmap_table(pagetable_t, uint64, uint64, uint64, int);
 static void kvmfreewalk(pagetable_t);
